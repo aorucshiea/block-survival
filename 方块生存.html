@@ -1282,24 +1282,33 @@ function rayBlockEnter(bx, by, bz) {          // 视线是否还落在这块 1m 
   }
   return t1 < 0 ? null : t0;
 }
-function nearestSubInBlock(bx, by, bz) {      // 粘滞挖块：准星钻穿小洞后，找离视线最近的剩余子格
+function nearestSubInBlock(bx, by, bz, n) {  // 粘滞挖块：在剩余实心里找"这一口 n³ 能咬到最多新料"的位置，其次离视线最近
+  n = n || 1;
   const vi = idx(bx, by, bz), id = world[vi];
   if (!id || id === 8 || SHAPES[id]) return null;
   const c = carved.get(vi);
   if (c && c.n >= SUB * SUB * SUB) return null;
   const o = eyePos(), d = viewDir();
-  let best = null, bestScore = Infinity;
-  for (let sx = 0; sx < SUB; sx++) for (let sy = 0; sy < SUB; sy++) for (let sz = 0; sz < SUB; sz++) {
-    if (c && c.bits[subIdx(sx, sy, sz)]) continue;
-    const dx = bx + (sx + 0.5) / SUB - o.x;
-    const dy = by + (sy + 0.5) / SUB - o.y;
-    const dz = bz + (sz + 0.5) / SUB - o.z;
+  const off = (n - 1) >> 1;                   // 和 doBite 的咬口中心对齐：origin = chip - ((n-1)>>1)
+  const maxO = SUB - n;
+  let best = null, bestSolid = 0, bestScore = Infinity;
+  for (let ox = 0; ox <= maxO; ox++) for (let oy = 0; oy <= maxO; oy++) for (let oz = 0; oz <= maxO; oz++) {
+    let solid = 0;
+    for (let dx = 0; dx < n; dx++) for (let dy = 0; dy < n; dy++) for (let dz = 0; dz < n; dz++)
+      if (!c || !c.bits[subIdx(ox + dx, oy + dy, oz + dz)]) solid++;
+    if (solid === 0 || solid < bestSolid) continue;
+    // 用咬口立方体中心到视线的垂直距离选点（同环先吃靠外的，洞从准星处往里长）
+    const dx = bx + (ox + n / 2) / SUB - o.x;
+    const dy = by + (oy + n / 2) / SUB - o.y;
+    const dz = bz + (oz + n / 2) / SUB - o.z;
     const along = dx * d.x + dy * d.y + dz * d.z;
-    if (along <= 0) continue;                 // 眼睛后面/身侧的子格不吃
+    if (along <= 0) continue;                 // 眼睛后面/身侧的不吃
     const perp2 = dx * dx + dy * dy + dz * dz - along * along;
-    const score = perp2 + along * along * 1e-4;   // 离视线最近优先；同环时先吃靠外的，洞从准星处往外扩
-    // 手长按“整块”算：准星已经够到这块（rayBlockEnter ≤ REACH），就不该因为块厚 1m、对面角 3m 而半途停手
-    if (score < bestScore) { bestScore = score; best = { x: bx, y: by, z: bz, sx, sy, sz }; }
+    const score = perp2 + along * along * 1e-4;
+    // 旧版按单个子格取"离视线最近"：大咬口（锤 2³/3³/4³）每次都咬在洞沿上，一半以上子格是已经挖掉的，
+    // 实测 2³ 一口只吃到 3.2/8 格 → 石锤凿石头 10.8s（设计值 3.2s）、双手刨原木 120 口（设计 40 口）。
+    // 现在优先挑"实心子格最多"的立方体（先填满这一口再吃边角），同实心数再比离视线远近。
+    if (solid > bestSolid || score < bestScore) { bestSolid = solid; bestScore = score; best = { x: bx, y: by, z: bz, sx: ox + off, sy: oy + off, sz: oz + off }; }
   }
   return best;
 }
@@ -1433,7 +1442,9 @@ function wellFloor(ax, az) {                  // 井底定位：井区内从地�
         if (!id || id === 8 || SHAPES[id] || BLOCKS[id].soft) continue;   // 空气/水/造型/软块跳过（井穿过树叶层继续）
         const c = carved.get(idx(gx, y, gz));
         if (!c) {                                     // 没咬过：整块顶就是这块的井底
-          if (!best || y > best.y) best = { y, sy: SUB - 1 };
+          // 同 y 也要比 sy：井区跨两块时（80% 概率）先扫到已咬过的块（sy 较低），
+          // 漏了 sy 比较就丢掉邻块没咬过的整块顶（sy=9）——井底判浅 → 井口半边实心、挖不下去
+          if (!best || y > best.y || (y === best.y && SUB - 1 > best.sy)) best = { y, sy: SUB - 1 };
           found = true; break;
         }
         scan: for (let sy = SUB - 1; sy >= 0; sy--)
@@ -1482,7 +1493,7 @@ function doBite(x, y, z, chip0, n, src) {    // 咬掉以命中子格为中心�
     finishBreak(x, y, z, id, 0);
   } else {
     if (c.n >= SUB * SUB * SUB / 2 && !c.half) { c.half = true; checkAroundForCollapse(x, y, z); }   // 大口会一步跨过 500，用标记只查一次
-    if (world[vi] !== id) return true;       // 塌方检查把这块顺带塌掉了：不再重复建网格
+    if (world[vi] !== id) return got;        // 塌方检查把这块顺带塌掉了：不再重复建网格
     rebuildCarvedMesh(x, y, z);
     refreshNeighborCarved(x, y, z);          // 邻块也咬过洞时，对面遮挡变了要重画（跨块子格级遮挡）
     if (firstBite) rebuildChunkAround(x, z); // 区块网格只关心"这格是否开始被咬"，第一口之后不用再动
@@ -1490,7 +1501,7 @@ function doBite(x, y, z, chip0, n, src) {    // 咬掉以命中子格为中心�
     const now = performance.now();
     if (now - lastMineSfx > 70) { sfxMine(id); lastMineSfx = now; }   // 连咬很快，声音别每口都叠成噪音
   }
-  return true;
+  return got;                                  // 返回这一口实际咬掉几个子格（0=没咬到）；调用方按真实体积算自伤
 }
 function stompFootprint() {                  // 踩脚印：雪/沙被踩实下陷——用 10cm 子格真实压出凹痕（不掉材料、不算挖掘）
   const sp = Math.hypot(P.vel.x, P.vel.z);
@@ -2708,7 +2719,13 @@ function updateHighlight() {
   } else if (mining.active && mining.hasTarget && mining.chip && world[idx(mining.chip.x, mining.chip.y, mining.chip.z)]) {
     const k = mining.chip, bn = k.n || 1;      // 正在挖：框缩到这一口咬掉的大小（1/2/3/4 × 10cm）
     const hs = bn * 0.1 + 0.01;
-    highlight.position.set(k.x + (k.sx + bn / 2) / SUB, k.y + (k.sy + bn / 2) / SUB, k.z + (k.sz + bn / 2) / SUB);
+    // 框要和 doBite 实际咬的立方体对齐（origin = chip - ((n-1)>>1)，贴边时 clamp）：旧框按 chip 起点画，
+    // 3³/4³ 口会偏半格~1格，看着框咬到空气上
+    const hoff = (bn - 1) >> 1;
+    const hox = Math.max(0, Math.min(SUB - bn, k.sx - hoff));
+    const hoy = Math.max(0, Math.min(SUB - bn, k.sy - hoff));
+    const hoz = Math.max(0, Math.min(SUB - bn, k.sz - hoff));
+    highlight.position.set(k.x + (hox + bn / 2) / SUB, k.y + (hoy + bn / 2) / SUB, k.z + (hoz + bn / 2) / SUB);
     highlight.scale.set(hs, hs, hs);
     aimTip('咬掉 ' + (bn * 10) + 'cm · ' + BLOCKS[world[idx(k.x, k.y, k.z)]].name);
   } else {
@@ -2809,11 +2826,8 @@ function updateMining(dt) {                  // 每帧调用：按住左键时�
     let match = hardnessMatch(m.matH, b.hardness);
     if (!m.tool) match = Math.min(1, match);              // 拳头不吃硬度红利（和凿整块一致）
     // 时间 = 起手（跟最短边走：最短边决定几锤能拆穿）+ 整块当量 × 体积^0.66（边缘效应：小件全是自由面，好拆但不线性）
-    // 空手基准：10cm 木板≈1.3s / 30cm≈2.4s / 50cm≈4s / 1m≈10s；工具 ×0.4（有杠杆支点，撬小件快得多）
-    const vol = o.sx * o.sy * o.sz;
-    const base = 0.9 + 3.5 * Math.min(o.sx, o.sy, o.sz);
-    const dur = (base + mineTime(o.mat, undefined, m.power * match) * Math.pow(vol, 0.66)) * (m.tool ? 0.4 : 1)
-      / (m.swing || 1) * mineWaterMult() * (P.exhausted ? 1.5 : 1) / bodyPenalty('hand');
+    // 空手基准：10cm 木板≈1.3s / 30cm≈2.5s / 50cm≈4s / 1m≈10s；工具 ×0.4（有杠杆支点，撬小件快得多）
+    const dur = smallMineDur(o, m, match);
     P.stam = Math.max(0, P.stam - m.drain * effortMult() * dt * 0.5 * (P.exhausted ? 0.4 : 1));   // 敲小方块也算干活（半耗）
     mining.progress += dt * (m.swing || 1) / dur;
     setCrack(o.x + o.sx / 2, o.y + o.sy / 2, o.z + o.sz / 2, o.sx, o.sy, o.sz, Math.min(1, mining.progress));
@@ -2832,10 +2846,11 @@ function updateMining(dt) {                  // 每帧调用：按住左键时�
     mineWhole(dt, t.x, t.y, t.z, t.face, t.point);
     return;
   }
+  const mode = digMode();                              // 这一手的挖掘方式（工具/单手/双手）与效力、耗力（粘滞选点要按口大小挑）
   let chip = t && !mining.autoBlock ? findChip(t) : null;   // 沿视线找第一个实体子格（可穿过雕刻的洞）
-  if (mining.autoBlock) {                      // 准星已穿洞/打到后面的块：仍咬住原块最近的剩余子格
+  if (mining.autoBlock) {                      // 准星已穿洞/打到后面的块：仍咬住原块剩下的实心（按这一口的大小挑最实的立方体）
     const ab = mining.autoBlock;
-    if (!chip || chip.x !== ab.x || chip.y !== ab.y || chip.z !== ab.z) chip = nearestSubInBlock(ab.x, ab.y, ab.z);
+    if (!chip || chip.x !== ab.x || chip.y !== ab.y || chip.z !== ab.z) chip = nearestSubInBlock(ab.x, ab.y, ab.z, mode.n);
   }
   if (!chip || chip.y === 0) { resetMining(); return; }
   // 脚下智能对齐：视线朝下、瞄到的实体子格顶面不高于脚底（往脚下/身下掏）→ 咬口自动落到身体覆盖范围内最高的实体子格
@@ -2894,7 +2909,6 @@ function updateMining(dt) {                  // 每帧调用：按住左键时�
     mining.hasTarget = true; mining.progress = 0;      // 换了目标就从头挖
     if (wasIdle) mining.chipT = 0;                     // 只有从闲到忙才立即咬第一口；脚下蛇形清层换格时保持节奏（不然一秒咬 60 口）
   }
-  const mode = digMode();                              // 这一手的挖掘方式（工具/单手/双手）与效力、耗力
   P.stam = Math.max(0, P.stam - mode.drain * effortMult() * dt * (P.exhausted ? 0.4 : 1));   // 力竭后输出降消耗也降（累瘫的人干活只会更温柔），慢节奏可持续挖而不是死锁
   if (P.stam <= 0) P.exhausted = true;
   mining.chipT = (mining.chipT || 0) - dt;
@@ -2914,12 +2928,17 @@ function updateMining(dt) {                  // 每帧调用：按住左键时�
   const chipDur = Math.max(chipFloor, mineTime(id, cohesionOf(chip.x, chip.y, chip.z, id), mode.power * match) * biteFrac / (mode.swing || 1) * slow / bodyPenalty('hand') * mineWaterMult());   // 整块当量×咬口比例，手伤/水里更慢
   if (mining.chipT <= 0) {                             // 每隔一小会儿咬一口；一口咬多大看手里的工具/姿势
     mining.chipT = chipDur;
-    if (doBite(chip.x, chip.y, chip.z, chip, biteN)) {
+    const got = doBite(chip.x, chip.y, chip.z, chip, biteN);
+    if (got) {
       swingT = 0;
       if (bareHand && BLOCKS[id].hardness > mode.matH) {   // 拳面比对方软：每口崩一次手（掉体力+手部损伤+一点血）
-        P.stam = Math.max(0, P.stam - 1);
-        hurtBody(Math.random() < 0.5 ? 'handL' : 'handR', 0.6, 0.15, '徒手凿' + BLOCKS[id].name + '崩了手');
-        if (handHurtTipCd <= 0) { handHurtTipCd = 20; showToast('徒手凿硬东西会崩伤手——挖点泥巴做个土锤吧（E 合成 · 草和沙太松散，做不成工具）'); }
+        // 自伤按这一口实际咬掉的子格数折算（3³=27 子格为基准：0.6 手 / 0.15 血 / 1 体力）。
+        // 旧版按"口"固定扣：10cm 单口挖穿一块原木要 1000 口 = 150 血——开局第一个目标"按住左键砍树"
+        // 实测 11.4 秒 667 口就把人挖死。按 got 折算后无论单口/双手刨，挖完整块的总自伤一致（约 22 手 / 5.6 血）
+        const hurtK = got / 27;
+        P.stam = Math.max(0, P.stam - 1 * hurtK);
+        hurtBody(Math.random() < 0.5 ? 'handL' : 'handR', 0.6 * hurtK, 0.15 * hurtK, '徒手凿' + BLOCKS[id].name + '崩了手');
+        if (handHurtTipCd <= 0) { handHurtTipCd = 20; showToast('徒手凿硬东西会崩伤手——左右键一起按「双手刨」快得多（一口 30cm）；攒够材料去 E 里打把锤子'); }
       }
     }
   }
@@ -3775,7 +3794,7 @@ const GOALS = [
   { text: '右手拿着工具箱（E 里点合成），中键(滚轮按下)放到地上', done: () => benchPlaced },
   { text: '【生存】喝一口水：R 键（低头找水塘，村庄有井）', done: () => drankOnce },
   { text: '【生存】吃一口东西：F 键（挖树叶掉苹果/浆果，树下采蘑菇）', done: () => ateOnce },
-  { text: '合成 4 根木棍，打一把小锤子（一口 20cm，挥得比空手快）', done: () => craftedTools >= 1 },
+  { text: '在 E 里打一把小锤子（一口 20cm，挥得比空手快）', done: () => craftedTools >= 1 },
   { text: '用材料合成任意方块', done: () => craftedBlocks >= 1 },
   { text: '挖到 10 个石头', progress: () => `（${stonesMined} / 10）`, done: () => stonesMined >= 10 },
   { text: '站在工具箱旁打一把镐子（中型 30cm）', done: () => craftedPick },
@@ -3843,6 +3862,12 @@ function mineTime(id, coh, power) {          // 空手挖碎一整块的当量�
     * (0.4 + 1.6 * coh)                      // 粘稠度相关性最大
     * (0.8 + 1.2 * flex)                     // 柔性越大越难挖（树叶软但弹，很费劲）
     / strengthMult() / (power || 1);
+}
+function smallMineDur(o, m, match) {         // 小方块挖掘时长（updateMining 与 selfTest 共用同一公式，避免测试测的是过期公式）
+  const vol = o.sx * o.sy * o.sz;
+  const base = 0.9 + 3.5 * Math.min(o.sx, o.sy, o.sz);   // 起手：最短边决定几锤能拆穿
+  return (base + mineTime(o.mat, undefined, m.power * match) * Math.pow(vol, 0.66)) * (m.tool ? 0.4 : 1)
+    / (m.swing || 1) * mineWaterMult() * (P.exhausted ? 1.5 : 1) / bodyPenalty('hand');
 }
 function gainXp(amount) {
   P.xp += amount;
@@ -4110,7 +4135,7 @@ function hurt(dmg, cause, part, skipBody = false) {   // 受伤（part 可选：
     const p = part || (Math.random() < 0.4 ? 'torso' : ['head', 'armL', 'armR', 'handL', 'handR', 'legL', 'legR', 'torso'][Math.floor(Math.random() * 8)]);
     hurtBody(p, dmg * 1.2, 0, null);         // 只扣部位不再扣血（血在上面已扣）
   }
-  noiseHit(200, 0.15, dmg >= 1 ? 0.25 : 0.1);   // 刮蹭级小伤轻响一下就行
+  if (dmg >= 0.2) noiseHit(200, 0.15, dmg >= 1 ? 0.25 : 0.1);   // 刮蹭级小伤轻响一下就行；空手每口 1/27 的微伤不刷 60 次/秒的噪音
   updateStatusUI();
   if (P.hp <= 0) die(cause);
 }
@@ -4254,11 +4279,13 @@ function survivalTick(dt) {                  // 每帧：数值随时间变化�
     const fatBurn = -P.calPool;
     P.fatPct = Math.max(3, P.fatPct - fatBurn / 1100);
     P.calPool = 0;
-  } else if (P.calPool > 600) {
+  } else if (P.calPool > 800) {
     // 溢出转脂肪：现实 1kg 脂肪 ≈ 7700kcal、体重约 65kg → 1% 体脂 ≈ 5000kcal
     // 修"满胃 0.64%/s"：旧公式 ×nH×60（60 倍速）且不扣热量池——永远转下去。现在转多少扣多少
     // 每营养小时最多转 900kcal（脂肪合成有生理上限≈0.12kg/h，不是无底洞）：暴食一天顶天 +1% 体脂
-    const conv = Math.min(P.calPool - 600, 900 * nH);
+    // 门槛 800 = 满格（10 格 × 80kcal）：旧 600 让开局 800kcal 立刻溢出——前 27 秒饥饿条就从 10 掉到 7.5，
+    // 玩家什么都没干却看到饱食度跳水；满格以上才存脂肪，饥饿条才如实反映"吃饱了"
+    const conv = Math.min(P.calPool - 800, 900 * nH);
     P.fatPct = Math.min(50, P.fatPct + conv / 5000);
     P.calPool -= conv;
   }
@@ -5504,7 +5531,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && !de
 // 主菜单文案：有档就「继续」
 if (bootSave) {
   document.getElementById('startBtn').textContent = '继 续 世 界';
-  document.querySelector('.mcSub').textContent += ` · 上次玩到第 ${bootSave.dayCount} 天`;
+  document.querySelector('.mcSub').textContent += ` · 上次玩到第 ${Number.isFinite(bootSave.dayCount) ? bootSave.dayCount : 1} 天`;   // 残档（缺 dayCount）别显示 undefined
   document.getElementById('regenBtn').textContent = '换一个世界（删档重开）';
 }
 
@@ -5767,8 +5794,8 @@ window.DEBUG = {
       const o = subVox[sv0], b = BLOCKS[o.mat];
       const m = digMode();
       let match = hardnessMatch(m.matH, b.hardness); if (!m.tool) match = Math.min(1, match);
-      const dur = (0.15 + o.sx * o.sy * o.sz * 12 * b.hardness / 2) / Math.max(0.05, m.power * match);
-      ok('小方块：单击一帧不消失（有挖掘时间，30cm 木板空手约 1.5s）', dur > 0.3 && (1 / 60) / dur < 0.5);
+      const dur = smallMineDur(o, m, match);                  // 用 updateMining 的同一公式（旧断言测的是过期公式）
+      ok('小方块：单击一帧不消失（有挖掘时间，30cm 木板空手约 2.5s）', dur > 1.5 && dur < 4 && (1 / 60) / dur < 0.5);
       removeSubVox(o);                                        // 清理测试网格
     }
     mining.active = false; resetMining();
@@ -6018,6 +6045,61 @@ window.DEBUG = {
       world[idx(gx, gy, gz)] = oldC;
       setBlockAndRebuild(bx, gy, gz, oldW);
       rebuildChunkAround(gx, gz);
+    }
+    // —— 23. 空手硬挖自伤按体积折算：10cm 单口不能把人挖死（旧版 0.15 血/口 × 1000 口 = 150 血） ——
+    {
+      placeFlat();
+      const bx = Math.floor(P.pos.x), bz = Math.floor(P.pos.z) - 2, by = Math.floor(P.pos.y) + 1;
+      const oldId = world[idx(bx, by, bz)];
+      setBlockAndRebuild(bx, by, bz, 4);                      // 一块原木（硬度 2.0 > 空手 1.6）
+      hands.L = null; hands.R = null; mining.both = false; P.stance = 0; applyStance();
+      P.hp = 100; P.stam = 100; P.exhausted = false; P.body.handL = 100; P.body.handR = 100;
+      const ex = P.pos.x, ey = P.pos.y + P.eyeH, ez = P.pos.z;
+      const dx = bx + 0.5 - ex, dy = by + 0.5 - ey, dz = bz + 0.5 - ez, len = Math.hypot(dx, dy, dz);
+      P.yaw = Math.atan2(-dx / len, -dz / len); P.pitch = Math.asin(dy / len);
+      _rayReady = false; mining.active = true; mining.pressT = 0; mining.autoBlock = null;
+      for (let i = 0; i < 60 * 4; i++) { _rayReady = false; updateMining(1 / 60); }   // 空手单口挖 4 秒
+      mining.active = false; resetMining();
+      const cn = (carved.get(idx(bx, by, bz)) || { n: 0 }).n;
+      ok('空手：10cm 单口挖硬料 4 秒只掉约 1/27 自伤（不再被自己的手挖死）', P.hp > 95 && cn > 100);
+      carved.delete(idx(bx, by, bz));
+      setBlockAndRebuild(bx, by, bz, oldId);
+      P.hp = 100; P.stam = 100; P.exhausted = false; P.body.handL = 100; P.body.handR = 100;
+    }
+    // —— 24. 井底跨块：先扫到已挖浅的块时，不能丢掉邻块未咬过的更高层（sy=9） ——
+    {
+      placeFlat();
+      const gx = Math.floor(P.pos.x), gz = Math.floor(P.pos.z), gy = topAt(gx, gz);
+      const idA = world[idx(gx, gy, gz)], idB = world[idx(gx, gy, gz - 1)];
+      setBlockAndRebuild(gx, gy, gz, 3);
+      setBlockAndRebuild(gx, gy, gz - 1, 3);
+      const bits = new Uint8Array(1000);
+      for (let sx = 0; sx < SUB; sx++) for (let sz = 0; sz < 5; sz++) for (let sy = 8; sy <= 9; sy++) bits[subIdx(sx, sy, sz)] = 1;
+      carved.set(idx(gx, gy, gz), { bits, n: 100, mesh: null });   // 块 A：顶两层被咬掉（井区内）
+      const wf = wellFloor(gx + 0.5, gz + 0.1);                    // 井锚贴块边：井区跨 gz-1 与 gz
+      ok('井底：跨块时取未咬邻块的最高层（sy=9，不被已咬块的低层覆盖）', !!wf && wf.y === gy && wf.sy === SUB - 1);
+      carved.delete(idx(gx, gy, gz));
+      setBlockAndRebuild(gx, gy, gz, idA);
+      setBlockAndRebuild(gx, gy, gz - 1, idB);
+    }
+    // —— 25. 大咬口选点：锤 2³ 一口应吃满 8 个实心子格（旧版咬在洞沿只吃 3.2 格） ——
+    {
+      placeFlat();
+      const bx = Math.floor(P.pos.x), bz = Math.floor(P.pos.z) - 2, by = Math.floor(P.pos.y) + 1;
+      const oldId = world[idx(bx, by, bz)];
+      setBlockAndRebuild(bx, by, bz, 3);
+      const ex = P.pos.x, ey = P.pos.y + P.eyeH, ez = P.pos.z;
+      const dx = bx + 0.5 - ex, dy = by + 0.5 - ey, dz = bz + 0.5 - ez, len = Math.hypot(dx, dy, dz);
+      P.yaw = Math.atan2(-dx / len, -dz / len); P.pitch = Math.asin(dy / len);
+      const c0 = carved.get(idx(bx, by, bz));
+      const chip = nearestSubInBlock(bx, by, bz, 2);
+      let solid = 0;
+      if (chip) {
+        const ox = Math.max(0, Math.min(SUB - 2, chip.sx)), oy = Math.max(0, Math.min(SUB - 2, chip.sy)), oz = Math.max(0, Math.min(SUB - 2, chip.sz));
+        for (let dx2 = 0; dx2 < 2; dx2++) for (let dy2 = 0; dy2 < 2; dy2++) for (let dz2 = 0; dz2 < 2; dz2++) if (!c0 || !c0.bits[subIdx(ox + dx2, oy + dy2, oz + dz2)]) solid++;
+      }
+      ok('粘滞选点：锤 2³ 一口吃到 8 格满额（不再咬在洞沿浪费）', !!chip && solid === 8);
+      setBlockAndRebuild(bx, by, bz, oldId);
     }
     // —— 复位 ——
     P.stance = 0; applyStance(); keys['KeyW'] = false;

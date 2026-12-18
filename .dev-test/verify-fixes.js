@@ -2,9 +2,12 @@
 // 固定种子：无存档时 SEED=Math.random()，每次加载都是新世界——E2E 选点/性能测量/挖掘行为全在漂移，
 // flaky 不是回归。预写 {v:1, seed} 骨架锁死世界（bootSave 只取 seed，其余字段由首次 saveGame 补全）
 const { chromium } = require('playwright');
+const fs = require('fs');
+// 本机没装 playwright 自带 chromium 时回退到系统 Chrome/Edge（Playwright 浏览器目录被清过）
+const CHROME = ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'].find(p => fs.existsSync(p));
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const errors = [];
   page.on('pageerror', e => errors.push('PAGEERROR: ' + e.message));
@@ -12,7 +15,7 @@ const { chromium } = require('playwright');
   await page.goto('file:///E:/zcode/方块生存.html');
   await page.waitForTimeout(1500);
 
-  // —— E2E1：站着瞄前方地面挖井，走过去掉进去 ——
+  // —— E2E1：站井边挖到够不着 → 走进坑 → 低头继续挖（REACH=2.5：站 1.1m 外只能挖 30~40cm）——
   const e2e = await page.evaluate(() => {
     setState('playing');
     let spot = null; const cx = WX >> 1, cz = WZ >> 1;
@@ -35,36 +38,46 @@ const { chromium } = require('playwright');
     const hit = frameRay();
     if (!hit || hit.type !== 'vox') return { ok: false, why: 'no vox hit', hit };
     const hb = { x: hit.x, y: hit.y, z: hit.z };                 // 实际命中的块=井位
-    mining.active = true;
-    for (let i = 0; i < 2400; i++) { _rayReady = false; updateMining(1 / 60); stepPhysics(1 / 60); }
-    mining.active = false;
-    // 井深：从命中块顶往下数连续整层清空（60cm 井心范围 4..6 子格）。
-    // 注意整块挖空的路径：块全空 → world[vi]=0 且 carved 记录删除——沙地软 40s 能挖穿 2 整块，
-    // 只数 carved 会把挖成的井量成 0。空气块=100cm 全清，两者都算
     const startGroundY = spot.t + 1;                 // 挖掘前玩家站的地面（E2E 起点即参照）
-    let depthCm = 0;
-    for (let y = hb.y; y > hb.y - 3; y--) {
-      if (world[idx(hb.x, y, hb.z)] === 0) { depthCm += 100; continue; }   // 整块挖空
-      const c = carved.get(idx(hb.x, y, hb.z));
-      if (!c) break;
-      for (let sy = SUB - 1; sy >= 0; sy--) {
-        let rowClear = true;
-        for (let sx = 3; sx <= 6; sx++) for (let sz = 3; sz <= 6; sz++) if (isSubSolid(c, sx, sy, sz)) rowClear = false;
-        if (rowClear) depthCm += 10; else break;
+    // 井深：从命中块顶往下数连续整层清空（60cm 井心范围 3..6 子格）。
+    // 整块挖空路径：块全空 → world[vi]=0 且 carved 记录删除——空气块=100cm 全清
+    const measureDepth = () => {
+      let d = 0;
+      for (let y = hb.y; y > hb.y - 3; y--) {
+        if (world[idx(hb.x, y, hb.z)] === 0) { d += 100; continue; }
+        const c = carved.get(idx(hb.x, y, hb.z));
+        if (!c) break;
+        for (let sy = SUB - 1; sy >= 0; sy--) {
+          let rowClear = true;
+          for (let sx = 3; sx <= 6; sx++) for (let sz = 3; sz <= 6; sz++) if (isSubSolid(c, sx, sy, sz)) rowClear = false;
+          if (rowClear) d += 10; else break;
+        }
       }
-    }
-    // 掉落判定：玩家此刻可能已经在井底（挖掘 40s 里跟着下沉），"走过去掉下去"的 y0 参照
-    // 必须用挖掘前的地面——已经掉下去过也算掉下去过
-    const fell = P.pos.y < startGroundY - 0.5;
+      return d;
+    };
+    // 阶段 1：站井边挖 8 秒（够得着多深挖多深）
+    mining.active = true; mining.pressT = 0;
+    for (let i = 0; i < 480; i++) { _rayReady = false; updateMining(1 / 60); stepPhysics(1 / 60); }
+    mining.active = false;
+    const depth1 = measureDepth();
+    // 阶段 2：走进井口掉下去（W 走，直到 y 下降 > 0.2）
+    let fell = false;
     keys['KeyW'] = true;
-    for (let i = 0; i < 300; i++) {
+    for (let i = 0; i < 120; i++) {
       stepPhysics(1 / 60);
-      if (P.pos.z < wellZ - 1.5) break;
+      if (P.pos.y < startGroundY - 0.2) { fell = true; break; }
     }
     keys['KeyW'] = false;
-    return { ok: true, spot, hb, depthCm, fell, groundY: startGroundY, endY: +P.pos.y.toFixed(2), walkedTo: +P.pos.z.toFixed(2), stanceNote: '全程站立未蹲' };
+    const yAfterWalk = +P.pos.y.toFixed(2);
+    // 阶段 3：低头挖脚下 8 秒（沉井，smartFootChip）
+    P.yaw = 0; P.pitch = -1.4; _rayReady = false;
+    mining.active = true; mining.pressT = 0;
+    for (let i = 0; i < 480; i++) { _rayReady = false; updateMining(1 / 60); stepPhysics(1 / 60); }
+    mining.active = false; resetMining();
+    const depth2 = measureDepth();
+    return { ok: true, spot, hb, depth1, fell, yAfterWalk, depth2, endY: +P.pos.y.toFixed(2), groundY: startGroundY };
   });
-  console.log('E2E 挖井走过去:', JSON.stringify(e2e));
+  console.log('E2E 挖井分步:', JSON.stringify(e2e));
   await page.screenshot({ path: 'E:/zcode/.dev-test/e2e-pit-walk.png' });
 
   // —— E2E2：小方块 ——

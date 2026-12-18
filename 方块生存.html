@@ -2913,12 +2913,17 @@ function updateMining(dt) {                  // 每帧调用：按住左键时�
   if (P.stam <= 0) P.exhausted = true;
   mining.chipT = (mining.chipT || 0) - dt;
   // 挖掘节奏：工具每击间隔按挥击倍率缩短——空手必须是最慢的挥击
-  const chipFloor = 0.012;                            // 只防一帧多咬（60fps 一帧 16.7ms）；旧 0.02 让空手每口拖 2 帧，整块木头凭空多花一倍时间
   const bareHand = !mode.tool;                         // 徒手（空手单手/双手刨都算）
   // 徒手扒松软土=一把抓：只在朝下掏井/脚边时一口 20cm（泥/草/沙/雪，硬度≤0.95）；平挖墙仍是 10cm 抠缝
   // 没有这个，徒手挖 60cm 井穿一块要 ~50s（力竭后 72s）——坑永远是浅凹，人掉不下去
   // 限制在 diggingDown：普通挖草/土墙时一次点击只咬 10cm，和 HUD 的"空手·一口10cm"一致
   const biteN = (bareHand && BLOCKS[id].hardness <= 0.95 && diggingDown) ? Math.max(mode.n, 2) : mode.n;
+  // 空手节奏下限：按材料硬度 × 口大小给足"徒手"的慢节奏。旧 0.012 让空手每秒 60 口——
+  // 1m 木块 17s、低头刨土（20cm 口）1.5s/块，比锤子还快，"空手效率低"的设定形同虚设。
+  // 0.03+0.015×硬度：土 0.044s/口、木 0.06s/口、石 0.075s/口；乘 biteN 后：
+  //   10cm 单口 ≈ 土 55s / 木 80s / 石 100s 一块；20cm 下挖 ≈ 11s 一块；30cm 双手刨 ≈ 12s 一块
+  //   工具仍是 0.012 下限（木锤/石锤 5s 一块），比空手快 2~16 倍，工具价值立得住
+  const chipFloor = bareHand ? (0.03 + 0.015 * BLOCKS[id].hardness) * biteN : 0.012;
   // 快慢是"工具×被挖"的交互：硬度配比决定这口凿不凿得动（软锤凿硬料 → 锤头形变吸能量，指数变慢）
   // （替代旧的"硬材料一律 ×2.5"——现在木锤凿石头 ×0.44、空手凿石头 ×0.28、空手凿铁 ×0.13，各自有各自的账）
   let match = hardnessMatch(mode.matH, BLOCKS[id].hardness);
@@ -6058,10 +6063,10 @@ window.DEBUG = {
       const dx = bx + 0.5 - ex, dy = by + 0.5 - ey, dz = bz + 0.5 - ez, len = Math.hypot(dx, dy, dz);
       P.yaw = Math.atan2(-dx / len, -dz / len); P.pitch = Math.asin(dy / len);
       _rayReady = false; mining.active = true; mining.pressT = 0; mining.autoBlock = null;
-      for (let i = 0; i < 60 * 4; i++) { _rayReady = false; updateMining(1 / 60); }   // 空手单口挖 4 秒
+      for (let i = 0; i < 60 * 6; i++) { _rayReady = false; updateMining(1 / 60); }   // 空手单口挖 6 秒（节奏下限 0.06s/口 → 约 100 口）
       mining.active = false; resetMining();
       const cn = (carved.get(idx(bx, by, bz)) || { n: 0 }).n;
-      ok('空手：10cm 单口挖硬料 4 秒只掉约 1/27 自伤（不再被自己的手挖死）', P.hp > 95 && cn > 100);
+      ok('空手：10cm 单口挖硬料 6 秒只咬约 100 口、只掉 1/27 自伤（不再被自己的手挖死）', P.hp > 95 && cn > 70 && cn < 140);
       carved.delete(idx(bx, by, bz));
       setBlockAndRebuild(bx, by, bz, oldId);
       P.hp = 100; P.stam = 100; P.exhausted = false; P.body.handL = 100; P.body.handR = 100;

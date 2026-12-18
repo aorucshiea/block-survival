@@ -69,13 +69,15 @@ const CHROME = ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C
     }
     keys['KeyW'] = false;
     const yAfterWalk = +P.pos.y.toFixed(2);
-    // 阶段 3：低头挖脚下 8 秒（沉井，smartFootChip）
+    // 阶段 3：低头挖脚下 12 秒（沉井，smartFootChip）：玩家跟着下沉；脚下块被挖开
+    // （不再用 hb 块 3..6 核心测深：走进坑后玩家可能偏到块边，smartFootChip 以玩家为中心挖，量错了会假失败）
     P.yaw = 0; P.pitch = -1.4; _rayReady = false;
     mining.active = true; mining.pressT = 0;
-    for (let i = 0; i < 480; i++) { _rayReady = false; updateMining(1 / 60); stepPhysics(1 / 60); }
+    for (let i = 0; i < 720; i++) { _rayReady = false; updateMining(1 / 60); stepPhysics(1 / 60); }
     mining.active = false; resetMining();
-    const depth2 = measureDepth();
-    return { ok: true, spot, hb, depth1, fell, yAfterWalk, depth2, endY: +P.pos.y.toFixed(2), groundY: startGroundY };
+    const endY = +P.pos.y.toFixed(2);
+    const under = carved.get(idx(Math.floor(P.pos.x), hb.y, Math.floor(P.pos.z)));
+    return { ok: true, spot, hb, depth1, fell, yAfterWalk, sank: +(yAfterWalk - endY).toFixed(2), carvedUnder: under ? under.n : 0, endY, groundY: startGroundY };
   });
   console.log('E2E 挖井分步:', JSON.stringify(e2e));
   await page.screenshot({ path: 'E:/zcode/.dev-test/e2e-pit-walk.png' });
